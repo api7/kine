@@ -43,7 +43,7 @@ var (
 				SELECT MAX(mkv.id) AS id
 				FROM kine AS mkv
 				WHERE
-					mkv.name LIKE ?
+					mkv.name LIKE ? ESCAPE '^'
 					%%s
 				GROUP BY mkv.name) AS maxkv
 				ON maxkv.id = kv.id
@@ -62,7 +62,7 @@ var (
 			SELECT MAX(mkv.id) AS id
 			FROM kine AS mkv
 			WHERE
-				mkv.name LIKE ?
+				mkv.name LIKE ? ESCAPE '^'
 			GROUP BY mkv.name) AS maxkv
 			ON maxkv.id = kv.id
 		WHERE
@@ -158,7 +158,7 @@ func New(ctx context.Context, dataSourceName string, tlsInfo tls.Config, connPoo
 		SELECT (%s) AS id, (%s) AS compact_revision, %s
 		FROM kine AS kv
 		WHERE
-			kv.name LIKE ? AND
+			kv.name LIKE ? ESCAPE '^' AND
 			kv.id > ?
 		ORDER BY kv.id ASC`, revSQL, compactRevSQL, columns))
 
