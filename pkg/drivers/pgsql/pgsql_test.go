@@ -69,7 +69,9 @@ func TestKeysMatchLiterally(t *testing.T) {
 
 // The driver prepares its statements, so after a few executions PostgreSQL may
 // run them with a generic plan, which cannot derive index bounds from a LIKE
-// bind parameter. The key filter must be served by an index either way.
+// bind parameter. The key filter must be served by an index under a custom
+// plan, under the plan auto mode settles on, and, for the statements that do
+// not also bound id, under a forced generic plan.
 func TestKeyQueriesUseNameIndex(t *testing.T) {
 	ctx := context.Background()
 	dsn := openTestDatabase(t)
@@ -112,13 +114,26 @@ func TestKeyQueriesUseNameIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+	// idBounded are the statements that also bound id, from above or below.
+	// Under a forced generic plan PostgreSQL 18 serves them from kine_pkey
+	// over that id range and filters the name range. Plain auto mode, which
+	// is what the driver runs, must still use a name index for them.
+	idBounded := map[string]bool{"ListRevisionStartSQL": true, "GetRevisionAfterSQL": true, "AfterSQL": true}
+	for _, mode := range []string{"force_custom_plan", "force_generic_plan", "auto"} {
 		if _, err := conn.ExecContext(ctx, "SET plan_cache_mode = "+mode); err != nil {
 			t.Fatal(err)
 		}
 		for name, stmt := range statements {
 			if _, err := conn.ExecContext(ctx, "PREPARE stmt AS "+stmt); err != nil {
 				t.Fatalf("prepare %s: %v", name, err)
+			}
+			if mode == "auto" {
+				// PostgreSQL considers a generic plan from the sixth execution.
+				for i := 0; i < 10; i++ {
+					if _, err := conn.ExecContext(ctx, "EXECUTE stmt("+args[name]+")"); err != nil {
+						t.Fatalf("execute %s: %v", name, err)
+					}
+				}
 			}
 			var plan string
 			err := conn.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) EXECUTE stmt("+args[name]+")").Scan(&plan)
@@ -128,9 +143,10 @@ func TestKeyQueriesUseNameIndex(t *testing.T) {
 			if err != nil {
 				t.Fatalf("explain %s: %v", name, err)
 			}
-			// The startKey continuation also bounds id from below, so a scan of
-			// kine_pkey over that id range is an acceptable generic plan for it.
-			if problem := nameRangeProblem(t, plan, name == "GetRevisionAfterSQL"); problem != "" {
+			// The startKey continuation's generic plan may scan kine_pkey from
+			// its lower id bound in any mode.
+			idBound := name == "GetRevisionAfterSQL" || mode == "force_generic_plan" && idBounded[name]
+			if problem := nameRangeProblem(t, plan, idBound); problem != "" {
 				t.Errorf("%s under %s: %s:\n%s", name, mode, problem, plan)
 			}
 		}
@@ -148,6 +164,7 @@ func TestNameRangeProblem(t *testing.T) {
 		{"bitmap child bounds name", plan(`{"Node Type": "Bitmap Heap Scan", "Recheck Cond": "((name >= $1) AND (name < $2))", "Plans": [{"Node Type": "Bitmap Index Scan", "Index Cond": "((name >= $1) AND (name < $2))"}]}`), false, true},
 		{"upper name bound as residual filter", plan(`{"Node Type": "Index Only Scan", "Index Cond": "(name >= $1)", "Filter": "(name < $2)"}`), false, false},
 		{"id-only index condition", plan(`{"Node Type": "Index Scan", "Index Cond": "(id > $3)", "Filter": "(((name)::text >= $1) AND ((name)::text < $2))"}`), false, false},
+		{"id upper bound accepted when allowed", plan(`{"Node Type": "Index Scan", "Index Cond": "(id <= $3)", "Filter": "(((name)::text >= $1) AND ((name)::text < $2))"}`), true, true},
 		{"id range accepted when allowed", plan(`{"Node Type": "Index Scan", "Index Cond": "((id <= $3) AND (id > $5))", "Filter": "(((name)::text >= $1) AND ((name)::text < $2))"}`), true, true},
 		{"sequential scan", plan(`{"Node Type": "Seq Scan", "Filter": "(((name)::text >= $1) AND ((name)::text < $2))"}`), true, false},
 	} {
@@ -160,12 +177,13 @@ func TestNameRangeProblem(t *testing.T) {
 var (
 	nameLowerBound = regexp.MustCompile(`name\)?(::text)? >= `)
 	nameUpperBound = regexp.MustCompile(`name\)?(::text)? < `)
+	idCond         = regexp.MustCompile(`\bid (<=|>) `)
 )
 
 // nameRangeProblem reports why the plan does not evaluate both bounds of the
 // name range as index bounds: a scan applies either as a residual filter, or no
-// index condition carries both. With idBound, a residual name filter is accepted on a scan whose
-// index condition bounds id from below.
+// index condition carries both. With idBound, a residual name filter is
+// accepted on a scan whose index condition bounds id.
 func nameRangeProblem(t *testing.T, plan string, idBound bool) string {
 	var root []struct {
 		Plan planNode `json:"Plan"`
@@ -181,7 +199,7 @@ func nameRangeProblem(t *testing.T, plan string, idBound bool) string {
 			bounded = true
 		}
 		if nameLowerBound.MatchString(n.Filter) || nameUpperBound.MatchString(n.Filter) {
-			if idBound && strings.Contains(n.IndexCond, "id >") {
+			if idBound && idCond.MatchString(n.IndexCond) {
 				bounded = true
 			} else if problem == "" {
 				problem = fmt.Sprintf("%s %s applies the name range as a filter", n.NodeType, n.IndexName)
