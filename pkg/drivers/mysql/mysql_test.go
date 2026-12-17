@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/k3s-io/kine/pkg/drivers/drivertest"
 	"github.com/k3s-io/kine/pkg/drivers/generic"
 	"github.com/k3s-io/kine/pkg/server"
@@ -15,8 +16,8 @@ import (
 )
 
 // openTestDatabase returns the DSN of a new database on the server of
-// KINE_TEST_MYSQL_DSN, e.g. root:pass@tcp(127.0.0.1:3306)/, whose user may
-// create databases. It also serves OceanBase in MySQL mode.
+// KINE_TEST_MYSQL_DSN, e.g. root:pass@tcp(127.0.0.1:3306)/?timeout=5s, whose
+// user may create databases. It also serves OceanBase in MySQL mode.
 func openTestDatabase(t *testing.T) string {
 	t.Helper()
 	dsn := os.Getenv("KINE_TEST_MYSQL_DSN")
@@ -32,7 +33,12 @@ func openTestDatabase(t *testing.T) string {
 		defer admin.Close()
 		_, _ = admin.Exec("DROP DATABASE IF EXISTS " + name)
 	})
-	return dsn + name
+	config, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.DBName = name
+	return config.FormatDSN()
 }
 
 func TestKeysMatchLiterally(t *testing.T) {
