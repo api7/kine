@@ -76,7 +76,8 @@ var (
 	// when the column collation is not C. A [start, end) range on name in the
 	// C collation is served by kine_name_c_id_index in both cases.
 	nameRangeFilter = `%[1]s.name COLLATE "C" >= ? AND %[1]s.name COLLATE "C" < ?`
-	nameLikeFilter  = `%[1]s.name LIKE ?`
+	// The pattern is escaped by server.KeyPattern.
+	nameLikeFilter = `%[1]s.name LIKE ? ESCAPE '^'`
 )
 
 type ErrRetry func(error) bool
@@ -268,7 +269,7 @@ func OpenWithDB(db *sql.DB, connPoolConfig ConnectionPoolConfig, paramCharacter 
 		DB: db,
 
 		nameRange:   nameFilter == nameRangeFilter,
-		afterAllSQL: afterSQL(nameLikeFilter),
+		afterAllSQL: afterSQL(`%[1]s.name LIKE ?`),
 
 		GetRevisionSQL: q(fmt.Sprintf(`
 			SELECT
@@ -448,8 +449,7 @@ func (d *Generic) After(ctx context.Context, prefix string, rev, limit int64) (*
 }
 
 // keyArgs returns the arguments that bind the key filter of the list, count
-// and after queries for a key pattern from sqllog: an exact key, or a prefix
-// ending in "/%".
+// and after queries for a pattern from server.KeyPattern.
 func (d *Generic) keyArgs(pattern string) []interface{} {
 	if !d.nameRange {
 		return []interface{}{pattern}
@@ -459,13 +459,15 @@ func (d *Generic) keyArgs(pattern string) []interface{} {
 }
 
 // keyRange returns the [start, end) range of names, in byte order, that the
-// pattern selects. For an exact key the end appends \x01: PostgreSQL text
-// cannot hold \x00, so no other name sorts between the two.
+// pattern selects. sqllog only passes prefixes that end in "/". For an exact
+// key the end appends \x01: PostgreSQL text cannot hold \x00, so no other name
+// sorts between the two.
 func keyRange(pattern string) (string, string) {
-	if prefix, ok := strings.CutSuffix(pattern, "/%"); ok {
-		return prefix + "/", prefix + "0"
+	key, prefix := server.ParseKeyPattern(pattern)
+	if prefix {
+		return key, strings.TrimSuffix(key, "/") + "0"
 	}
-	return pattern, pattern + "\x01"
+	return key, key + "\x01"
 }
 
 // applyLimit applies database-specific LIMIT clause to SQL query

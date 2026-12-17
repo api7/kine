@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/k3s-io/kine/pkg/drivers/drivertest"
 	"github.com/k3s-io/kine/pkg/drivers/generic"
+	"github.com/k3s-io/kine/pkg/server"
 	"github.com/k3s-io/kine/pkg/tls"
 )
 
@@ -54,36 +56,15 @@ func openTestDatabase(t *testing.T) string {
 	return strings.TrimPrefix(u.String(), "postgres://")
 }
 
-func TestKeyWithLikeWildcardIsMatchedLiterally(t *testing.T) {
-	ctx := context.Background()
-	backend, err := New(ctx, openTestDatabase(t), tls.Config{}, generic.ConnectionPoolConfig{}, nil, time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	for _, key := range []string{"/registry/axb", "/registry/a_b", "/registry/a_b/c", "/registry/a%b/c"} {
-		if _, err := backend.Create(ctx, key, []byte(key), 0); err != nil {
-			t.Fatalf("create %s: %v", key, err)
-		}
-	}
-
-	_, kv, err := backend.Get(ctx, "/registry/a_b", "", 1, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if kv == nil || kv.Key != "/registry/a_b" {
-		t.Fatalf("get /registry/a_b returned %+v", kv)
-	}
-
-	for prefix, want := range map[string]string{"/registry/a_b/": "/registry/a_b/c", "/registry/a%b/": "/registry/a%b/c"} {
-		_, kvs, err := backend.List(ctx, prefix, "", 0, 0)
+func TestKeysMatchLiterally(t *testing.T) {
+	dsn := openTestDatabase(t)
+	drivertest.KeysMatchLiterally(t, func() server.Backend {
+		backend, err := New(context.Background(), dsn, tls.Config{}, generic.ConnectionPoolConfig{}, nil, time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(kvs) != 1 || kvs[0].Key != want {
-			t.Fatalf("list %s returned %d keys, want only %s", prefix, len(kvs), want)
-		}
-	}
+		return backend
+	})
 }
 
 // The driver prepares its statements, so after a few executions PostgreSQL may

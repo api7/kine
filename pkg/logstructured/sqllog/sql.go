@@ -49,7 +49,7 @@ func (s *SQLLog) Start(ctx context.Context) error {
 func (s *SQLLog) compactStart(ctx context.Context) error {
 	logrus.Tracef("COMPACTSTART")
 
-	rows, err := s.d.After(ctx, "compact_rev_key", 0, 0)
+	rows, err := s.d.After(ctx, server.KeyPattern("compact_rev_key", false), 0, 0)
 	if err != nil {
 		return err
 	}
@@ -254,11 +254,7 @@ func (s *SQLLog) CompactRevision(ctx context.Context) (int64, error) {
 }
 
 func (s *SQLLog) After(ctx context.Context, prefix string, revision, limit int64) (int64, []*server.Event, error) {
-	if strings.HasSuffix(prefix, "/") {
-		prefix += "%"
-	}
-
-	rows, err := s.d.After(ctx, prefix, revision, limit)
+	rows, err := s.d.After(ctx, server.KeyPattern(prefix, strings.HasSuffix(prefix, "/")), revision, limit)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -291,16 +287,17 @@ func (s *SQLLog) List(ctx context.Context, prefix, startKey string, limit, revis
 	)
 
 	// It's assumed that when there is a start key that that key exists.
-	if strings.HasSuffix(prefix, "/") {
+	isPrefix := strings.HasSuffix(prefix, "/")
+	if isPrefix {
 		// In the situation of a list start the startKey will not exist so set to ""
 		if prefix == startKey {
 			startKey = ""
 		}
-		prefix += "%"
 	} else {
 		// Also if this isn't a list there is no reason to pass startKey
 		startKey = ""
 	}
+	prefix = server.KeyPattern(prefix, isPrefix)
 
 	if revision == 0 {
 		rows, err = s.d.ListCurrent(ctx, prefix, limit, includeDeleted)
@@ -543,10 +540,7 @@ func canSkipRevision(rev, skip int64, skipTime time.Time) bool {
 }
 
 func (s *SQLLog) Count(ctx context.Context, prefix string) (int64, int64, error) {
-	if strings.HasSuffix(prefix, "/") {
-		prefix += "%"
-	}
-	return s.d.Count(ctx, prefix)
+	return s.d.Count(ctx, server.KeyPattern(prefix, strings.HasSuffix(prefix, "/")))
 }
 
 func (s *SQLLog) Append(ctx context.Context, event *server.Event) (int64, error) {
