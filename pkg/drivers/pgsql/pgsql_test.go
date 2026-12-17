@@ -146,6 +146,7 @@ func TestNameRangeProblem(t *testing.T) {
 	}{
 		{"name bounds in index condition", plan(`{"Node Type": "Index Only Scan", "Index Cond": "((name >= $1) AND (name < $2))"}`), false, true},
 		{"bitmap child bounds name", plan(`{"Node Type": "Bitmap Heap Scan", "Recheck Cond": "((name >= $1) AND (name < $2))", "Plans": [{"Node Type": "Bitmap Index Scan", "Index Cond": "((name >= $1) AND (name < $2))"}]}`), false, true},
+		{"upper name bound as residual filter", plan(`{"Node Type": "Index Only Scan", "Index Cond": "(name >= $1)", "Filter": "(name < $2)"}`), false, false},
 		{"id-only index condition", plan(`{"Node Type": "Index Scan", "Index Cond": "(id > $3)", "Filter": "(((name)::text >= $1) AND ((name)::text < $2))"}`), false, false},
 		{"id range accepted when allowed", plan(`{"Node Type": "Index Scan", "Index Cond": "((id <= $3) AND (id > $5))", "Filter": "(((name)::text >= $1) AND ((name)::text < $2))"}`), true, true},
 		{"sequential scan", plan(`{"Node Type": "Seq Scan", "Filter": "(((name)::text >= $1) AND ((name)::text < $2))"}`), true, false},
@@ -156,11 +157,14 @@ func TestNameRangeProblem(t *testing.T) {
 	}
 }
 
-var nameLowerBound = regexp.MustCompile(`name\)?(::text)? >=`)
+var (
+	nameLowerBound = regexp.MustCompile(`name\)?(::text)? >= `)
+	nameUpperBound = regexp.MustCompile(`name\)?(::text)? < `)
+)
 
-// nameRangeProblem reports why the plan does not evaluate the name range as
-// index bounds: a scan applies it as a residual filter, or no index condition
-// carries it. With idBound, a residual name filter is accepted on a scan whose
+// nameRangeProblem reports why the plan does not evaluate both bounds of the
+// name range as index bounds: a scan applies either as a residual filter, or no
+// index condition carries both. With idBound, a residual name filter is accepted on a scan whose
 // index condition bounds id from below.
 func nameRangeProblem(t *testing.T, plan string, idBound bool) string {
 	var root []struct {
@@ -173,10 +177,10 @@ func nameRangeProblem(t *testing.T, plan string, idBound bool) string {
 	var problem string
 	var walk func(n planNode)
 	walk = func(n planNode) {
-		if nameLowerBound.MatchString(n.IndexCond) {
+		if nameLowerBound.MatchString(n.IndexCond) && nameUpperBound.MatchString(n.IndexCond) {
 			bounded = true
 		}
-		if nameLowerBound.MatchString(n.Filter) {
+		if nameLowerBound.MatchString(n.Filter) || nameUpperBound.MatchString(n.Filter) {
 			if idBound && strings.Contains(n.IndexCond, "id >") {
 				bounded = true
 			} else if problem == "" {
