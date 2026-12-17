@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -146,34 +147,70 @@ func TestKeyQueriesUseNameIndex(t *testing.T) {
 			if err != nil {
 				t.Fatalf("explain %s: %v", name, err)
 			}
-			if scans := fullScansForKeyFilter(t, plan); len(scans) > 0 {
-				t.Errorf("%s under %s filters names by a full scan (%s):\n%s", name, mode, strings.Join(scans, ", "), plan)
+			// The startKey continuation also bounds id from below, so a scan of
+			// kine_pkey over that id range is an acceptable generic plan for it.
+			if problem := nameRangeProblem(t, plan, name == "GetRevisionAfterSQL"); problem != "" {
+				t.Errorf("%s under %s: %s:\n%s", name, mode, problem, plan)
 			}
 		}
 	}
 }
 
-// fullScansForKeyFilter returns the scans that evaluate the name filter without
-// an index condition bounding them, i.e. that read the whole table or index.
-func fullScansForKeyFilter(t *testing.T, plan string) []string {
+func TestNameRangeProblem(t *testing.T) {
+	plan := func(node string) string { return `[{"Plan": ` + node + `}]` }
+	for _, c := range []struct {
+		name, plan string
+		idBound    bool
+		ok         bool
+	}{
+		{"name bounds in index condition", plan(`{"Node Type": "Index Only Scan", "Index Cond": "((name >= $1) AND (name < $2))"}`), false, true},
+		{"bitmap child bounds name", plan(`{"Node Type": "Bitmap Heap Scan", "Recheck Cond": "((name >= $1) AND (name < $2))", "Plans": [{"Node Type": "Bitmap Index Scan", "Index Cond": "((name >= $1) AND (name < $2))"}]}`), false, true},
+		{"id-only index condition", plan(`{"Node Type": "Index Scan", "Index Cond": "(id > $3)", "Filter": "(((name)::text >= $1) AND ((name)::text < $2))"}`), false, false},
+		{"id range accepted when allowed", plan(`{"Node Type": "Index Scan", "Index Cond": "((id <= $3) AND (id > $5))", "Filter": "(((name)::text >= $1) AND ((name)::text < $2))"}`), true, true},
+		{"sequential scan", plan(`{"Node Type": "Seq Scan", "Filter": "(((name)::text >= $1) AND ((name)::text < $2))"}`), true, false},
+	} {
+		if got := nameRangeProblem(t, c.plan, c.idBound); (got == "") != c.ok {
+			t.Errorf("%s: problem %q, want ok=%v", c.name, got, c.ok)
+		}
+	}
+}
+
+var nameLowerBound = regexp.MustCompile(`name\)?(::text)? >=`)
+
+// nameRangeProblem reports why the plan does not evaluate the name range as
+// index bounds: a scan applies it as a residual filter, or no index condition
+// carries it. With idBound, a residual name filter is accepted on a scan whose
+// index condition bounds id from below.
+func nameRangeProblem(t *testing.T, plan string, idBound bool) string {
 	var root []struct {
 		Plan planNode `json:"Plan"`
 	}
 	if err := json.Unmarshal([]byte(plan), &root); err != nil {
 		t.Fatal(err)
 	}
-	var scans []string
+	var bounded bool
+	var problem string
 	var walk func(n planNode)
 	walk = func(n planNode) {
-		if strings.Contains(n.Filter, "name") && n.IndexCond == "" {
-			scans = append(scans, n.NodeType+" "+n.IndexName)
+		if nameLowerBound.MatchString(n.IndexCond) {
+			bounded = true
+		}
+		if nameLowerBound.MatchString(n.Filter) {
+			if idBound && strings.Contains(n.IndexCond, "id >") {
+				bounded = true
+			} else if problem == "" {
+				problem = fmt.Sprintf("%s %s applies the name range as a filter", n.NodeType, n.IndexName)
+			}
 		}
 		for _, c := range n.Plans {
 			walk(c)
 		}
 	}
 	walk(root[0].Plan)
-	return scans
+	if problem == "" && !bounded {
+		problem = "no index condition bounds the name range"
+	}
+	return problem
 }
 
 type planNode struct {
