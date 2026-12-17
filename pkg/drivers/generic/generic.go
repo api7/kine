@@ -49,7 +49,9 @@ var (
 				ikv.name = ? AND
 				ikv.id <= ?)`
 
-	genericListSQL = fmt.Sprintf(`
+	// listSQL is completed with the key filter on mkv, an extra condition, and
+	// the includeDeleted placeholder.
+	listSQL = fmt.Sprintf(`
 		SELECT *
 		FROM (
 			SELECT (%s), (%s), %s
@@ -58,36 +60,23 @@ var (
 				SELECT MAX(mkv.id) AS id
 				FROM kine AS mkv
 				WHERE
-					mkv.name LIKE ?
-					%%s
+					%%[1]s
+					%%[2]s
 				GROUP BY mkv.name) AS maxkv
 				ON maxkv.id = kv.id
 			WHERE
 				kv.deleted = 0 OR
-				?
+				%%[3]s
 		) AS lkv
 		ORDER BY lkv.theid ASC
 		`, revSQL, compactRevSQL, columns)
 
-	panweiListSQL = fmt.Sprintf(`
-		SELECT *
-		FROM (
-			SELECT (%s), (%s), %s
-			FROM kine AS kv
-			JOIN (
-				SELECT MAX(mkv.id) AS id
-				FROM kine AS mkv
-				WHERE
-					mkv.name LIKE ?
-					%%s
-				GROUP BY mkv.name) AS maxkv
-				ON maxkv.id = kv.id
-			WHERE
-				kv.deleted = 0 OR
-				?::boolean
-		) AS lkv
-		ORDER BY lkv.theid ASC
-		`, revSQL, compactRevSQL, columns)
+	// PostgreSQL cannot use an index for LIKE on a bind parameter once a
+	// prepared statement switches to its generic plan, nor for any LIKE prefix
+	// when the column collation is not C. A [start, end) range on name in the
+	// C collation is served by kine_name_c_id_index in both cases.
+	nameRangeFilter = `%[1]s.name COLLATE "C" >= ? AND %[1]s.name COLLATE "C" < ?`
+	nameLikeFilter  = `%[1]s.name LIKE ?`
 )
 
 type ErrRetry func(error) bool
@@ -139,6 +128,11 @@ type Generic struct {
 	ResetIsolationSQL     string
 	FillRetryDuration     time.Duration
 	LimitSQL              LimitSQL
+
+	// nameRange makes the list, count and after queries bind the [start, end)
+	// bounds from keyRange where they would otherwise bind the LIKE pattern.
+	nameRange   bool
+	afterAllSQL string
 }
 
 func q(sql, param string, numbered bool) string {
@@ -250,13 +244,31 @@ func OpenWithDB(db *sql.DB, connPoolConfig ConnectionPoolConfig, paramCharacter 
 		metricsRegisterer.MustRegister(collectors.NewDBStatsCollector(db, "kine"))
 	}
 
-	listSQL := genericListSQL
-	if driverName == "panweidb" {
-		listSQL = panweiListSQL
+	nameFilter, includeDeleted := nameLikeFilter, "?"
+	switch driverName {
+	case "pgx":
+		nameFilter = nameRangeFilter
+	case "panweidb":
+		includeDeleted = "?::boolean"
+	}
+	list := func(extra string) string {
+		return fmt.Sprintf(listSQL, fmt.Sprintf(nameFilter, "mkv"), extra, includeDeleted)
+	}
+	afterSQL := func(nameFilter string) string {
+		return q(fmt.Sprintf(`
+			SELECT (%s), (%s), %s
+			FROM kine AS kv
+			WHERE
+				%s AND
+				kv.id > ?
+			ORDER BY kv.id ASC`, revSQL, compactRevSQL, columns, fmt.Sprintf(nameFilter, "kv")), paramCharacter, numbered)
 	}
 
 	return &Generic{
 		DB: db,
+
+		nameRange:   nameFilter == nameRangeFilter,
+		afterAllSQL: afterSQL(nameLikeFilter),
 
 		GetRevisionSQL: q(fmt.Sprintf(`
 			SELECT
@@ -264,23 +276,17 @@ func OpenWithDB(db *sql.DB, connPoolConfig ConnectionPoolConfig, paramCharacter 
 			FROM kine AS kv
 			WHERE kv.id = ?`, columns), paramCharacter, numbered),
 
-		GetCurrentSQL:        q(fmt.Sprintf(listSQL, ""), paramCharacter, numbered),
-		ListRevisionStartSQL: q(fmt.Sprintf(listSQL, "AND mkv.id <= ?"), paramCharacter, numbered),
-		GetRevisionAfterSQL:  q(fmt.Sprintf(listSQL, idOfKey), paramCharacter, numbered),
+		GetCurrentSQL:        q(list(""), paramCharacter, numbered),
+		ListRevisionStartSQL: q(list("AND mkv.id <= ?"), paramCharacter, numbered),
+		GetRevisionAfterSQL:  q(list(idOfKey), paramCharacter, numbered),
 
 		CountSQL: q(fmt.Sprintf(`
 			SELECT (%s), COUNT(c.theid)
 			FROM (
 				%s
-			) c`, revSQL, fmt.Sprintf(listSQL, "")), paramCharacter, numbered),
+			) c`, revSQL, list("")), paramCharacter, numbered),
 
-		AfterSQL: q(fmt.Sprintf(`
-			SELECT (%s), (%s), %s
-			FROM kine AS kv
-			WHERE
-				kv.name LIKE ? AND
-				kv.id > ?
-			ORDER BY kv.id ASC`, revSQL, compactRevSQL, columns), paramCharacter, numbered),
+		AfterSQL: afterSQL(nameFilter),
 
 		DeleteSQL: q(`
 			DELETE FROM kine AS kv
@@ -390,7 +396,7 @@ func (d *Generic) ListCurrent(ctx context.Context, prefix string, limit int64, i
 	if limit > 0 {
 		sql = d.applyLimit(sql, limit)
 	}
-	return d.query(ctx, sql, prefix, includeDeleted)
+	return d.query(ctx, sql, append(d.keyArgs(prefix), includeDeleted)...)
 }
 
 func (d *Generic) List(ctx context.Context, prefix, startKey string, limit, revision int64, includeDeleted bool) (*sql.Rows, error) {
@@ -399,14 +405,14 @@ func (d *Generic) List(ctx context.Context, prefix, startKey string, limit, revi
 		if limit > 0 {
 			sql = d.applyLimit(sql, limit)
 		}
-		return d.query(ctx, sql, prefix, revision, includeDeleted)
+		return d.query(ctx, sql, append(d.keyArgs(prefix), revision, includeDeleted)...)
 	}
 
 	sql := d.GetRevisionAfterSQL
 	if limit > 0 {
 		sql = d.applyLimit(sql, limit)
 	}
-	return d.query(ctx, sql, prefix, revision, startKey, revision, includeDeleted)
+	return d.query(ctx, sql, append(d.keyArgs(prefix), revision, startKey, revision, includeDeleted)...)
 }
 
 func (d *Generic) Count(ctx context.Context, prefix string) (int64, int64, error) {
@@ -415,7 +421,7 @@ func (d *Generic) Count(ctx context.Context, prefix string) (int64, int64, error
 		id  int64
 	)
 
-	row := d.queryRow(ctx, d.CountSQL, prefix, false)
+	row := d.queryRow(ctx, d.CountSQL, append(d.keyArgs(prefix), false)...)
 	err := row.Scan(&rev, &id)
 	return rev.Int64, id, err
 }
@@ -431,11 +437,35 @@ func (d *Generic) CurrentRevision(ctx context.Context) (int64, error) {
 }
 
 func (d *Generic) After(ctx context.Context, prefix string, rev, limit int64) (*sql.Rows, error) {
-	sql := d.AfterSQL
+	sql, args := d.AfterSQL, d.keyArgs(prefix)
+	if d.nameRange && prefix == "%" {
+		sql, args = d.afterAllSQL, []interface{}{prefix}
+	}
 	if limit > 0 {
 		sql = d.applyLimit(sql, limit)
 	}
-	return d.query(ctx, sql, prefix, rev)
+	return d.query(ctx, sql, append(args, rev)...)
+}
+
+// keyArgs returns the arguments that bind the key filter of the list, count
+// and after queries for a key pattern from sqllog: an exact key, or a prefix
+// ending in "/%".
+func (d *Generic) keyArgs(pattern string) []interface{} {
+	if !d.nameRange {
+		return []interface{}{pattern}
+	}
+	start, end := keyRange(pattern)
+	return []interface{}{start, end}
+}
+
+// keyRange returns the [start, end) range of names, in byte order, that the
+// pattern selects. For an exact key the end appends \x01: PostgreSQL text
+// cannot hold \x00, so no other name sorts between the two.
+func keyRange(pattern string) (string, string) {
+	if prefix, ok := strings.CutSuffix(pattern, "/%"); ok {
+		return prefix + "/", prefix + "0"
+	}
+	return pattern, pattern + "\x01"
 }
 
 // applyLimit applies database-specific LIMIT clause to SQL query

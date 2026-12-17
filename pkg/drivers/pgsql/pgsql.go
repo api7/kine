@@ -45,6 +45,8 @@ var (
 		`CREATE INDEX IF NOT EXISTS kine_id_deleted_index ON kine (id,deleted)`,
 		`CREATE INDEX IF NOT EXISTS kine_prev_revision_index ON kine (prev_revision)`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS kine_name_prev_revision_uindex ON kine (name, prev_revision)`,
+		// Serves the name range filter of the generic list, count and after queries.
+		`CREATE INDEX IF NOT EXISTS kine_name_c_id_index ON kine (name COLLATE "C", id)`,
 	}
 	createDB = "CREATE DATABASE "
 )
