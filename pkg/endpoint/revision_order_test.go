@@ -59,6 +59,20 @@ func (d *testDB) exec(query string) {
 	}
 }
 
+// insertAt inserts key with an id that leaves a run of missing ones below it.
+func (d *testDB) insertAt(db interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}, id int64, key string) {
+	d.t.Helper()
+	query := fmt.Sprintf("INSERT INTO kine(id, name, created, deleted, create_revision, prev_revision, lease) VALUES (%d, '%s', 1, 0, 0, 0, 0)", id, key)
+	if d.scheme == "sqlserver" {
+		query = "SET IDENTITY_INSERT kine ON; " + query + "; SET IDENTITY_INSERT kine OFF"
+	}
+	if _, err := db.Exec(query); err != nil {
+		d.t.Fatalf("%s: %v", query, err)
+	}
+}
+
 func (d *testDB) kine(endpoint string, poll time.Duration) *sqliteKine {
 	d.t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -185,6 +199,74 @@ func TestWatchWaitsForAnOpenTransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectKeys(t, next(t, watch, 2), "/k/a", "/k/b")
+}
+
+// A restarted database can continue with a much higher id.
+func TestListPassesALongRunOfMissingRevisions(t *testing.T) {
+	for _, run := range []int64{10_000, 1_000_000} {
+		t.Run(fmt.Sprint(run), func(t *testing.T) {
+			d := openTestDB(t, true)
+			k := d.kine(d.endpoint, 0)
+			var version string
+			if d.scheme == "mysql" {
+				if err := d.QueryRow("SELECT VERSION()").Scan(&version); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if run > 10_000 && (d.scheme != "mysql" && d.scheme != "sqlserver" || strings.Contains(version, "OceanBase")) {
+				t.Skip("the run is filled, because uncommitted rows cannot be seen")
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			seed := k.put(t, ctx, "/k/seed", "v")
+			list := func(ctx context.Context) (keys []string, err error) {
+				resp, err := k.client.Get(ctx, "/k/", clientv3.WithPrefix())
+				if err != nil {
+					return nil, err
+				}
+				for _, kv := range resp.Kvs {
+					keys = append(keys, string(kv.Key))
+				}
+				return keys, nil
+			}
+
+			tx, err := d.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.insertAt(tx, seed+run/2, "/k/a")
+			d.insertAt(d, seed+run, "/k/b")
+			short, cancelShort := context.WithTimeout(ctx, time.Second)
+			defer cancelShort()
+			if keys, err := list(short); err == nil {
+				t.Fatalf("the list passed an open transaction: %v", keys)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			keys, err := list(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			expectKeys(t, keys, "/k/seed", "/k/a", "/k/b")
+
+			d.insertAt(d, seed+2*run, "/k/c")
+			start := time.Now()
+			if keys, err = list(ctx); err != nil {
+				t.Fatal(err)
+			}
+			took := time.Since(start)
+			expectKeys(t, keys, "/k/seed", "/k/a", "/k/b", "/k/c")
+			var rows int
+			if err := d.QueryRow("SELECT COUNT(*) FROM kine").Scan(&rows); err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("the list took %s, %d rows", took, rows)
+			if took > 3*time.Second || int64(rows) > 25_000 {
+				t.Errorf("the list took %s, %d rows", took, rows)
+			}
+		})
+	}
 }
 
 // Another server compacts rows that this one has not read yet.

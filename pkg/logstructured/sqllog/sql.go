@@ -459,6 +459,7 @@ func (s *SQLLog) poll(result chan interface{}, pollStart int64) {
 	var (
 		last        = pollStart
 		fillRetry   time.Duration
+		vacant      revisions
 		waitForMore = true
 	)
 
@@ -521,7 +522,8 @@ func (s *SQLLog) poll(result chan interface{}, pollStart int64) {
 			next := rev + 1
 			// Ensure that we are notifying events in a sequential fashion. For example if we find row 4 before 3
 			// we don't want to notify row 4 because 3 is essentially dropped forever.
-			if event.KV.ModRevision != next {
+			skipsVacant := vacant == revisions{next, event.KV.ModRevision - 1}
+			if event.KV.ModRevision != next && !skipsVacant {
 				logrus.Tracef("MODREVISION GAP: expected %v, got %v", next, event.KV.ModRevision)
 				waitForMore = false
 				if s.position.openGap(next) {
@@ -532,7 +534,7 @@ func (s *SQLLog) poll(result chan interface{}, pollStart int64) {
 					// driver to inject an extra delay before we look again and fill.
 					fillRetry = fillRetryMin
 					s.d.FillRetryDelay(s.ctx)
-				} else if err := s.d.Fill(s.ctx, next, min(event.KV.ModRevision-1, next+fillBatchSize-1)); err != nil {
+				} else if vacant, err = s.fillGap(revisions{next, event.KV.ModRevision - 1}); err != nil {
 					// Its transaction is still open, or has just committed. The revision must
 					// not be skipped: the row would be lost for every watch.
 					logrus.Tracef("FILL FAILED, revision=%d, err=%v", next, err)

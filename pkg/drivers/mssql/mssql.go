@@ -199,6 +199,8 @@ func New(ctx context.Context, dataSourceName string, tlsInfo tls.Config, connPoo
 		INSERT INTO kine(id, name, created, deleted, create_revision, prev_revision, lease, value, old_value)
 		VALUES %s;
 		SET IDENTITY_INSERT kine OFF`
+	// The hint makes the read wait for locks also with READ_COMMITTED_SNAPSHOT.
+	dialect.VacantSQL = q(`SELECT COUNT(*) FROM kine WITH (READCOMMITTEDLOCK) WHERE id BETWEEN ? AND ?`)
 	dialect.FillRetryDuration = time.Millisecond * 5
 	// MSSQL doesn't support DELETE FROM table AS alias syntax
 	dialect.DeleteSQL = q(`DELETE FROM kine WHERE id = ?`)

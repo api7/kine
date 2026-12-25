@@ -127,6 +127,7 @@ type Generic struct {
 	InsertSQL             string
 	FillSQL               string
 	FillRangeSQL          string
+	VacantSQL             string
 	InsertLastInsertIDSQL string
 	GetSizeSQL            string
 	Retry                 ErrRetry
@@ -465,6 +466,18 @@ func (d *Generic) Fill(ctx context.Context, from, to int64) error {
 	}
 	_, err := d.execute(ctx, fmt.Sprintf(d.FillRangeSQL, strings.Join(values, ", ")))
 	return err
+}
+
+// Vacant waits for the open transactions that inserted a row from from to to,
+// and reports whether there is none in the end. It returns false if the
+// database has no read that sees uncommitted rows.
+func (d *Generic) Vacant(ctx context.Context, from, to int64) (bool, error) {
+	if d.VacantSQL == "" {
+		return false, nil
+	}
+	var count int64
+	err := d.queryRow(ctx, d.VacantSQL, from, to).Scan(&count)
+	return err == nil && count == 0, err
 }
 
 func (d *Generic) IsFill(key string) bool {

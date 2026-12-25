@@ -117,6 +117,32 @@ func (s *SQLLog) settle(ctx context.Context, revision int64) (int64, error) {
 	return revision, s.waitFor(ctx, revision)
 }
 
+// revisions is a range that includes both ends.
+type revisions struct{ from, to int64 }
+
+// fillGap makes sure that no row can still appear in a part of the missing
+// revisions, by filling them. In a long run, which a restarted database leaves,
+// it only fills both ends, and returns the rest if that is confirmed vacant.
+// An insert can have its id before its row is there to be seen. Its id is close
+// to those in use, where the fill makes that insert fail and take a new id.
+func (s *SQLLog) fillGap(gap revisions) (vacant revisions, err error) {
+	if gap.to-gap.from < 3*fillBatchSize {
+		return vacant, s.d.Fill(s.ctx, gap.from, min(gap.to, gap.from+fillBatchSize-1))
+	}
+	rest := revisions{gap.from + fillBatchSize, gap.to - fillBatchSize}
+	if err := s.d.Fill(s.ctx, gap.from, rest.from-1); err != nil {
+		return vacant, err
+	}
+	if err := s.d.Fill(s.ctx, rest.to+1, gap.to); err != nil {
+		return vacant, err
+	}
+	if ok, err := s.d.Vacant(s.ctx, rest.from, rest.to); err != nil || !ok {
+		return vacant, err
+	}
+	logrus.Infof("GAP revisions %d to %d are not in use", rest.from, rest.to)
+	return rest, nil
+}
+
 // reportGaps logs which revision holds back all watches and lists. It does not
 // run in the poll loop, because a fill can block there until the transaction
 // that took the revision ends.

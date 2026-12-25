@@ -51,6 +51,7 @@ type Dialect interface {
 	Compact(ctx context.Context, from, to int64) (int64, error)
 	PostCompact(ctx context.Context) error
 	Fill(ctx context.Context, from, to int64) error
+	Vacant(ctx context.Context, from, to int64) (bool, error)
 	IsFill(key string) bool
 	BeginTx(ctx context.Context, opts *sql.TxOptions) (Transaction, error)
 	GetSize(ctx context.Context) (int64, error)

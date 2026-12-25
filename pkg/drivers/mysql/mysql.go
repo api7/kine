@@ -117,6 +117,14 @@ func New(ctx context.Context, dataSourceName string, tlsInfo tls.Config, connPoo
 	if err := setup(dialect.DB); err != nil {
 		return nil, err
 	}
+	var version string
+	if err := dialect.DB.QueryRow("SELECT VERSION()").Scan(&version); err != nil {
+		return nil, err
+	}
+	// A locking read of OceanBase does not see uncommitted rows.
+	if !strings.Contains(version, "OceanBase") {
+		dialect.VacantSQL = `SELECT COUNT(*) FROM kine WHERE id BETWEEN ? AND ? LOCK IN SHARE MODE`
+	}
 
 	dialect.Migrate(context.Background())
 	return logstructured.New(sqllog.New(dialect, pollInterval)), nil

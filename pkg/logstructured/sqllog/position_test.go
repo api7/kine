@@ -52,6 +52,7 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
+	dialect.VacantSQL = "SELECT COUNT(*) FROM kine WHERE id BETWEEN ? AND ?"
 	d := &openTxDialect{Dialect: dialect, ended: make(chan struct{})}
 	sql := sqllog.New(d, 20*time.Millisecond)
 	e := &env{t: t, log: logstructured.New(sql), sql: sql, db: dialect.DB, end: func() { close(d.ended) }}
@@ -192,14 +193,19 @@ func TestCompactionStopsBelowAnOpenTransaction(t *testing.T) {
 }
 
 // A restarted SQL Server continues with an id that is up to 10000 higher.
+// The dialect of SQLite has a single writer, so any read sees all rows.
 func TestListPassesAJumpOfTheIDs(t *testing.T) {
 	e := newEnv(t)
 	e.end()
-	last := e.open + 10000
+	last := e.open + 1_000_000
 	e.insert(last, "/k/c")
 	rev, keys, err := e.list(5 * time.Second)
 	if err != nil || rev != last || fmt.Sprint(keys) != "[/k/seed /k/b /k/c]" {
 		t.Fatalf("list: rev=%d keys=%v err=%v", rev, keys, err)
+	}
+	var rows int
+	if err := e.db.QueryRow("SELECT COUNT(*) FROM kine").Scan(&rows); err != nil || rows > 2*1000+10 {
+		t.Fatalf("%d rows, err=%v", rows, err)
 	}
 }
 
