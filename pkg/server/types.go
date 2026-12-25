@@ -18,6 +18,12 @@ var (
 	ErrGRPCUnhealthy = rpctypes.ErrGRPCUnhealthy
 )
 
+// NewErrInsertFailed is returned when a revision was not written for another
+// reason than a newer revision of its key.
+func NewErrInsertFailed(err error) error {
+	return status.Error(codes.Unavailable, "etcdserver: failed to insert row: "+err.Error())
+}
+
 type Backend interface {
 	Start(ctx context.Context) error
 	Get(ctx context.Context, key, rangeEnd string, limit, revision int64) (int64, *KeyValue, error)
@@ -34,7 +40,7 @@ type Backend interface {
 type Dialect interface {
 	ListCurrent(ctx context.Context, prefix string, limit int64, includeDeleted bool) (*sql.Rows, error)
 	List(ctx context.Context, prefix, startKey string, limit, revision int64, includeDeleted bool) (*sql.Rows, error)
-	Count(ctx context.Context, prefix string) (int64, int64, error)
+	Count(ctx context.Context, prefix string, revision int64) (int64, int64, error)
 	CurrentRevision(ctx context.Context) (int64, error)
 	After(ctx context.Context, prefix string, rev, limit int64) (*sql.Rows, error)
 	Insert(ctx context.Context, key string, create, delete bool, createRevision, previousRevision int64, ttl int64, value, prevValue []byte) (int64, error)
@@ -42,9 +48,10 @@ type Dialect interface {
 	DeleteRevision(ctx context.Context, revision int64) error
 	GetCompactRevision(ctx context.Context) (int64, error)
 	SetCompactRevision(ctx context.Context, revision int64) error
-	Compact(ctx context.Context, revision int64) (int64, error)
+	Compact(ctx context.Context, from, to int64) (int64, error)
 	PostCompact(ctx context.Context) error
-	Fill(ctx context.Context, revision int64) error
+	Fill(ctx context.Context, from, to int64) error
+	Vacant(ctx context.Context, from, to int64) (bool, error)
 	IsFill(key string) bool
 	BeginTx(ctx context.Context, opts *sql.TxOptions) (Transaction, error)
 	GetSize(ctx context.Context) (int64, error)
@@ -58,7 +65,7 @@ type Transaction interface {
 	MustRollback()
 	GetCompactRevision(ctx context.Context) (int64, error)
 	SetCompactRevision(ctx context.Context, revision int64) error
-	Compact(ctx context.Context, revision int64) (int64, error)
+	Compact(ctx context.Context, from, to int64) (int64, error)
 	GetRevision(ctx context.Context, revision int64) (*sql.Rows, error)
 	DeleteRevision(ctx context.Context, revision int64) error
 	CurrentRevision(ctx context.Context) (int64, error)

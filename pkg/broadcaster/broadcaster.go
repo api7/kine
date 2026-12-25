@@ -49,6 +49,19 @@ func (b *Broadcaster) unsub(sub chan interface{}, lock bool) {
 	}
 }
 
+// CloseAll ends all current subscriptions. The input stays connected.
+func (b *Broadcaster) CloseAll() {
+	b.Lock()
+	defer b.Unlock()
+	b.closeAll()
+}
+
+func (b *Broadcaster) closeAll() {
+	for sub := range b.subs {
+		b.unsub(sub, false)
+	}
+}
+
 func (b *Broadcaster) start(connect ConnectFunc) error {
 	c, err := connect()
 	if err != nil {
@@ -67,17 +80,15 @@ func (b *Broadcaster) stream(input chan interface{}) {
 			select {
 			case sub <- item:
 			default:
-				// Slow consumer, drop
-				go b.unsub(sub, true)
+				// Slow consumer, drop. It must not get a later item after the lost one.
+				b.unsub(sub, false)
 			}
 		}
 		b.Unlock()
 	}
 
 	b.Lock()
-	for sub := range b.subs {
-		b.unsub(sub, false)
-	}
+	defer b.Unlock()
+	b.closeAll()
 	b.running = false
-	b.Unlock()
 }

@@ -126,9 +126,12 @@ type Generic struct {
 	PostCompactSQL        string
 	InsertSQL             string
 	FillSQL               string
+	FillRangeSQL          string
+	VacantSQL             string
 	InsertLastInsertIDSQL string
 	GetSizeSQL            string
 	Retry                 ErrRetry
+	// InsertRetry tells whether an insert failed because its id is taken.
 	InsertRetry           ErrRetry
 	TranslateErr          TranslateErr
 	ErrCode               ErrCode
@@ -272,7 +275,7 @@ func OpenWithDB(db *sql.DB, connPoolConfig ConnectionPoolConfig, paramCharacter 
 			SELECT (%s), COUNT(c.theid)
 			FROM (
 				%s
-			) c`, revSQL, fmt.Sprintf(listSQL, "")), paramCharacter, numbered),
+			) c`, revSQL, fmt.Sprintf(listSQL, "AND mkv.id <= ?")), paramCharacter, numbered),
 
 		AfterSQL: q(fmt.Sprintf(`
 			SELECT (%s), (%s), %s
@@ -299,6 +302,8 @@ func OpenWithDB(db *sql.DB, connPoolConfig ConnectionPoolConfig, paramCharacter 
 
 		FillSQL: q(`INSERT INTO kine(id, name, created, deleted, create_revision, prev_revision, lease, value, old_value)
 			values(?, ?, ?, ?, ?, ?, ?, ?, ?)`, paramCharacter, numbered),
+		FillRangeSQL: `INSERT INTO kine(id, name, created, deleted, create_revision, prev_revision, lease, value, old_value)
+			VALUES %s`,
 	}, nil
 }
 
@@ -326,7 +331,7 @@ func (d *Generic) execute(ctx context.Context, sql string, args ...interface{}) 
 		defer d.Unlock()
 	}
 
-	wait := strategy.Backoff(backoff.Linear(100 + time.Millisecond))
+	wait := strategy.Backoff(backoff.Linear(100 * time.Millisecond))
 	for i := uint(0); i < 20; i++ {
 		logrus.Tracef("EXEC (try: %d) %v : %s", i, args, util.Stripped(sql))
 		startTime := time.Now()
@@ -357,9 +362,9 @@ func (d *Generic) SetCompactRevision(ctx context.Context, revision int64) error 
 	return err
 }
 
-func (d *Generic) Compact(ctx context.Context, revision int64) (int64, error) {
-	logrus.Tracef("COMPACT %v", revision)
-	res, err := d.execute(ctx, d.CompactSQL, revision, revision)
+func (d *Generic) Compact(ctx context.Context, from, to int64) (int64, error) {
+	logrus.Tracef("COMPACT %v => %v", from, to)
+	res, err := d.execute(ctx, d.CompactSQL, from, to, from, to)
 	if err != nil {
 		return 0, err
 	}
@@ -409,13 +414,14 @@ func (d *Generic) List(ctx context.Context, prefix, startKey string, limit, revi
 	return d.query(ctx, sql, prefix, revision, startKey, revision, includeDeleted)
 }
 
-func (d *Generic) Count(ctx context.Context, prefix string) (int64, int64, error) {
+// Count returns the number of keys as of revision.
+func (d *Generic) Count(ctx context.Context, prefix string, revision int64) (int64, int64, error) {
 	var (
 		rev sql.NullInt64
 		id  int64
 	)
 
-	row := d.queryRow(ctx, d.CountSQL, prefix, false)
+	row := d.queryRow(ctx, d.CountSQL, prefix, revision, false)
 	err := row.Scan(&rev, &id)
 	return rev.Int64, id, err
 }
@@ -447,9 +453,32 @@ func (d *Generic) applyLimit(sql string, limit int64) string {
 	return fmt.Sprintf("%s LIMIT %d", sql, limit)
 }
 
-func (d *Generic) Fill(ctx context.Context, revision int64) error {
-	_, err := d.execute(ctx, d.FillSQL, revision, fmt.Sprintf("gap-%d", revision), 0, 1, 0, 0, 0, []byte(nil), []byte(nil))
+// Fill inserts a deleted row for each revision from from to to, or none if one
+// of them is taken. Databases can leave thousands of ids unused at once, as SQL
+// Server does when it restarts.
+func (d *Generic) Fill(ctx context.Context, from, to int64) error {
+	if from == to {
+		_, err := d.execute(ctx, d.FillSQL, from, fmt.Sprintf("gap-%d", from), 0, 1, 0, 0, 0, []byte(nil), []byte(nil))
+		return err
+	}
+	values := make([]string, 0, to-from+1)
+	for rev := from; rev <= to; rev++ {
+		values = append(values, fmt.Sprintf("(%d, 'gap-%d', 0, 1, 0, 0, 0, NULL, NULL)", rev, rev))
+	}
+	_, err := d.execute(ctx, fmt.Sprintf(d.FillRangeSQL, strings.Join(values, ", ")))
 	return err
+}
+
+// Vacant waits for the open transactions that inserted a row from from to to,
+// and reports whether there is none in the end. It returns false if the
+// database has no read that sees uncommitted rows.
+func (d *Generic) Vacant(ctx context.Context, from, to int64) (bool, error) {
+	if d.VacantSQL == "" {
+		return false, nil
+	}
+	var count int64
+	err := d.queryRow(ctx, d.VacantSQL, from, to).Scan(&count)
+	return err == nil && count == 0, err
 }
 
 func (d *Generic) IsFill(key string) bool {
@@ -457,13 +486,15 @@ func (d *Generic) IsFill(key string) bool {
 }
 
 func (d *Generic) Insert(ctx context.Context, key string, create, delete bool, createRevision, previousRevision int64, ttl int64, value, prevValue []byte) (id int64, err error) {
-	if d.TranslateErr != nil {
-		defer func() {
-			if err != nil {
-				err = d.TranslateErr(err)
-			}
-		}()
+	idTaken := func(err error) bool {
+		return err != nil && d.InsertRetry != nil && d.InsertRetry(err)
 	}
+	defer func() {
+		// A taken id says nothing about the key.
+		if err != nil && d.TranslateErr != nil && !idTaken(err) {
+			err = d.TranslateErr(err)
+		}
+	}()
 
 	cVal := 0
 	dVal := 0
@@ -474,24 +505,27 @@ func (d *Generic) Insert(ctx context.Context, key string, create, delete bool, c
 		dVal = 1
 	}
 
-	if d.LastInsertID {
-		row, err := d.execute(ctx, d.InsertLastInsertIDSQL, key, cVal, dVal, createRevision, previousRevision, ttl, value, prevValue)
-		if err != nil {
-			return 0, err
+	insert := func() (id int64, err error) {
+		if d.LastInsertID {
+			row, err := d.execute(ctx, d.InsertLastInsertIDSQL, key, cVal, dVal, createRevision, previousRevision, ttl, value, prevValue)
+			if err != nil {
+				return 0, err
+			}
+			return row.LastInsertId()
 		}
-		return row.LastInsertId()
+		err = d.queryRow(ctx, d.InsertSQL, key, cVal, dVal, createRevision, previousRevision, ttl, value, prevValue).Scan(&id)
+		return id, err
 	}
 
-	// Drivers without LastInsertID support may conflict on the serial id key when inserting rows,
+	// Drivers may conflict on the serial id key when inserting rows,
 	// as the ID is reserved at the beginning of the implicit transaction, but does not become
 	// visible until the transaction completes, at which point we may have already created a gap fill record.
 	// Retry the insert if the driver indicates a retriable insert error, to avoid presenting a spurious
 	// duplicate key error to the client.
-	wait := strategy.Backoff(backoff.Linear(100 + time.Millisecond))
+	wait := strategy.Backoff(backoff.Linear(100 * time.Millisecond))
 	for i := uint(0); i < 20; i++ {
-		row := d.queryRow(ctx, d.InsertSQL, key, cVal, dVal, createRevision, previousRevision, ttl, value, prevValue)
-		err = row.Scan(&id)
-		if err != nil && d.InsertRetry != nil && d.InsertRetry(err) {
+		id, err = insert()
+		if idTaken(err) {
 			wait(i)
 			continue
 		}
