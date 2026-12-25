@@ -153,6 +153,7 @@ outer:
 
 		iterCompactRev = compactRev
 		compactedRev = compactRev
+		currentRev = s.position.get()
 
 		for iterCompactRev < targetCompactRev {
 			// Set move iteration target compactBatchSize revisions forward, or
@@ -203,10 +204,9 @@ func (s *SQLLog) compact(compactRev int64, targetCompactRev int64) (int64, int64
 	}
 	defer t.MustRollback()
 
-	currentRev, err := t.CurrentRevision(s.ctx)
-	if err != nil {
-		return compactRev, targetCompactRev, errors.Wrap(err, "failed to get current revision")
-	}
+	// Not MAX(id): an open transaction may still add a row below it. Reading it
+	// here would also make MySQL block all inserts until the compaction ends.
+	currentRev := s.position.get()
 
 	dbCompactRev, err := t.GetCompactRevision(s.ctx)
 	if err != nil {
@@ -219,9 +219,8 @@ func (s *SQLLog) compact(compactRev int64, targetCompactRev int64) (int64, int64
 		return dbCompactRev, currentRev, server.ErrCompacted
 	}
 
-	// Ensure that we never compact the most recent 1000 revisions, nor a
-	// revision that an open transaction may still add.
-	targetCompactRev = min(safeCompactRev(targetCompactRev, currentRev), s.position.get())
+	// Ensure that we never compact the most recent 1000 revisions
+	targetCompactRev = safeCompactRev(targetCompactRev, currentRev)
 
 	// Don't bother compacting to a revision that has already been compacted
 	if targetCompactRev <= compactRev {

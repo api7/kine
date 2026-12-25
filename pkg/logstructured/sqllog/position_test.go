@@ -179,15 +179,14 @@ func TestCompactionStopsBelowAnOpenTransaction(t *testing.T) {
 		e.insert(id, fmt.Sprint("/o/", id))
 	}
 	target := e.open + 100
-	rev, err := e.sql.CompactTo(0, target)
-	if err != nil || rev != e.open-1 {
-		t.Fatalf("expected to compact to %d, got %d, err=%v", e.open-1, rev, err)
+	if rev, err := e.sql.CompactTo(0, target); rev != 0 {
+		t.Fatalf("compacted to %d although %d is open, err=%v", rev, e.open, err)
 	}
 	e.end()
 	if _, _, err := e.list(5 * time.Second); err != nil {
 		t.Fatal(err)
 	}
-	if rev, err = e.sql.CompactTo(rev, target); err != nil || rev != target {
+	if rev, err := e.sql.CompactTo(0, target); err != nil || rev != target {
 		t.Fatalf("expected to compact to %d, got %d, err=%v", target, rev, err)
 	}
 }
