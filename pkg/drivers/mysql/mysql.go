@@ -5,6 +5,7 @@ import (
 	cryptotls "crypto/tls"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -85,15 +86,19 @@ func New(ctx context.Context, dataSourceName string, tlsInfo tls.Config, connPoo
 			WHERE
 				kp.name != 'compact_rev_key' AND
 				kp.prev_revision != 0 AND
+				kp.id > ? AND
 				kp.id <= ?
 			UNION
 			SELECT kd.id AS id
 			FROM kine AS kd
 			WHERE
 				kd.deleted != 0 AND
+				kd.id > ? AND
 				kd.id <= ?
 		) AS ks
 		ON kv.id = ks.id`
+	dialect.FillRetryDuration = time.Millisecond * 5
+	dialect.InsertRetry = idTaken
 	dialect.TranslateErr = func(err error) error {
 		if err, ok := err.(*mysql.MySQLError); ok && err.Number == 1062 {
 			return server.ErrKeyExists
@@ -115,6 +120,13 @@ func New(ctx context.Context, dataSourceName string, tlsInfo tls.Config, connPoo
 
 	dialect.Migrate(context.Background())
 	return logstructured.New(sqllog.New(dialect, pollInterval)), nil
+}
+
+// idTaken tells a taken id from a conflict on the unique index of the key.
+func idTaken(err error) bool {
+	// The message ends with the index: 'PRIMARY', or 'kine.PRIMARY' since MySQL 8.0.19.
+	mysqlErr, ok := err.(*mysql.MySQLError)
+	return ok && mysqlErr.Number == 1062 && strings.HasSuffix(mysqlErr.Message, "PRIMARY'")
 }
 
 func setup(db *sql.DB) error {

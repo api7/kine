@@ -174,12 +174,14 @@ func New(ctx context.Context, dataSourceName string, tlsInfo tls.Config, connPoo
 			WHERE
 				kp.name != 'compact_rev_key' AND
 				kp.prev_revision != 0 AND
+				kp.id > ? AND
 				kp.id <= ?
 			UNION
 			SELECT kd.id AS id
 			FROM kine AS kd
 			WHERE
 				kd.deleted != 0 AND
+				kd.id > ? AND
 				kd.id <= ?
 		) AS ks
 		ON kv.id = ks.id`)
@@ -192,6 +194,11 @@ func New(ctx context.Context, dataSourceName string, tlsInfo tls.Config, connPoo
 		INSERT INTO kine(id, name, created, deleted, create_revision, prev_revision, lease, value, old_value)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?);
 		SET IDENTITY_INSERT kine OFF`)
+	dialect.FillRangeSQL = `
+		SET IDENTITY_INSERT kine ON;
+		INSERT INTO kine(id, name, created, deleted, create_revision, prev_revision, lease, value, old_value)
+		VALUES %s;
+		SET IDENTITY_INSERT kine OFF`
 	dialect.FillRetryDuration = time.Millisecond * 5
 	// MSSQL doesn't support DELETE FROM table AS alias syntax
 	dialect.DeleteSQL = q(`DELETE FROM kine WHERE id = ?`)
@@ -201,11 +208,9 @@ func New(ctx context.Context, dataSourceName string, tlsInfo tls.Config, connPoo
 	}
 	dialect.InsertRetry = func(err error) bool {
 		if mssqlErr, ok := err.(mssql.Error); ok {
-			// 2627 = Violation of PRIMARY KEY constraint
-			// 2601 = Cannot insert duplicate key row
-			if mssqlErr.Number == 2627 || mssqlErr.Number == 2601 {
-				return true
-			}
+			// 2627 = Violation of PRIMARY KEY constraint. A conflict on the unique
+			// index of the key is 2601, which a retry cannot solve.
+			return mssqlErr.Number == 2627
 		}
 		return false
 	}

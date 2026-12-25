@@ -27,6 +27,7 @@ type SQLLog struct {
 	ctx          context.Context
 	notify       chan int64
 	pollInterval time.Duration
+	position     position
 }
 
 func New(d server.Dialect, pollInterval time.Duration) *SQLLog {
@@ -43,7 +44,14 @@ func New(d server.Dialect, pollInterval time.Duration) *SQLLog {
 
 func (s *SQLLog) Start(ctx context.Context) error {
 	s.ctx = ctx
-	return s.compactStart(s.ctx)
+	if err := s.compactStart(s.ctx); err != nil {
+		return err
+	}
+	// Lists wait for the poll loop, so it cannot wait for the first watch.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	_, err := s.broadcaster.Subscribe(ctx, s.startWatch)
+	return err
 }
 
 func (s *SQLLog) compactStart(ctx context.Context) error {
@@ -211,8 +219,9 @@ func (s *SQLLog) compact(compactRev int64, targetCompactRev int64) (int64, int64
 		return dbCompactRev, currentRev, server.ErrCompacted
 	}
 
-	// Ensure that we never compact the most recent 1000 revisions
-	targetCompactRev = safeCompactRev(targetCompactRev, currentRev)
+	// Ensure that we never compact the most recent 1000 revisions, nor a
+	// revision that an open transaction may still add.
+	targetCompactRev = min(safeCompactRev(targetCompactRev, currentRev), s.position.get())
 
 	// Don't bother compacting to a revision that has already been compacted
 	if targetCompactRev <= compactRev {
@@ -223,13 +232,15 @@ func (s *SQLLog) compact(compactRev int64, targetCompactRev int64) (int64, int64
 	logrus.Infof("COMPACT compactRev=%d targetCompactRev=%d currentRev=%d", compactRev, targetCompactRev, currentRev)
 
 	start := time.Now()
-	deletedRows, err := t.Compact(s.ctx, targetCompactRev)
-	if err != nil {
-		return compactRev, targetCompactRev, errors.Wrapf(err, "failed to compact to revision %d", targetCompactRev)
-	}
-
+	// Record the revision first: if it came last and timed out, all the deletes
+	// would be rolled back.
 	if err := t.SetCompactRevision(s.ctx, targetCompactRev); err != nil {
 		return compactRev, targetCompactRev, errors.Wrap(err, "failed to record compact revision")
+	}
+
+	deletedRows, err := t.Compact(s.ctx, compactRev, targetCompactRev)
+	if err != nil {
+		return compactRev, targetCompactRev, errors.Wrapf(err, "failed to compact to revision %d", targetCompactRev)
 	}
 
 	if err := t.Commit(); err != nil {
@@ -245,25 +256,32 @@ func (s *SQLLog) postCompact() error {
 	return s.d.PostCompact(s.ctx)
 }
 
+// CurrentRevision returns the latest revision below which no other can appear.
 func (s *SQLLog) CurrentRevision(ctx context.Context) (int64, error) {
-	return s.d.CurrentRevision(ctx)
+	return s.position.get(), nil
 }
 
 func (s *SQLLog) CompactRevision(ctx context.Context) (int64, error) {
 	return s.d.GetCompactRevision(ctx)
 }
 
+// After returns the events after revision up to the position, and the position.
+// A watch that has subscribed before gets all later events from the poll loop.
 func (s *SQLLog) After(ctx context.Context, prefix string, revision, limit int64) (int64, []*server.Event, error) {
 	if strings.HasSuffix(prefix, "/") {
 		prefix += "%"
 	}
 
+	current := s.position.get()
 	rows, err := s.d.After(ctx, prefix, revision, limit)
 	if err != nil {
 		return 0, nil, err
 	}
 
 	rev, compact, result, err := RowsToEvents(rows)
+	if err != nil {
+		return 0, nil, err
+	}
 
 	if revision > 0 && len(result) == 0 {
 		// a zero length result won't have the compact or current revisions so get them manually
@@ -281,7 +299,10 @@ func (s *SQLLog) After(ctx context.Context, prefix string, revision, limit int64
 		return rev, nil, server.ErrCompacted
 	}
 
-	return rev, result, err
+	for len(result) > 0 && result[len(result)-1].KV.ModRevision > current {
+		result = result[:len(result)-1]
+	}
+	return current, result, nil
 }
 
 func (s *SQLLog) List(ctx context.Context, prefix, startKey string, limit, revision int64, includeDeleted bool) (int64, []*server.Event, error) {
@@ -290,11 +311,17 @@ func (s *SQLLog) List(ctx context.Context, prefix, startKey string, limit, revis
 		err  error
 	)
 
+	current := s.position.get()
+	isList := strings.HasSuffix(prefix, "/")
+
 	// It's assumed that when there is a start key that that key exists.
-	if strings.HasSuffix(prefix, "/") {
+	if isList {
 		// In the situation of a list start the startKey will not exist so set to ""
-		if prefix == startKey {
+		if prefix == startKey || revision == 0 {
 			startKey = ""
+		}
+		if revision, err = s.settle(ctx, revision); err != nil {
+			return revision, nil, err
 		}
 		prefix += "%"
 	} else {
@@ -341,7 +368,12 @@ func (s *SQLLog) List(ctx context.Context, prefix, startKey string, limit, revis
 	default:
 	}
 
-	return rev, result, err
+	if isList {
+		return revision, result, nil
+	}
+	// A single key is returned as it is now, without waiting. The revision of a
+	// key that never existed stays 0.
+	return min(rev, current), result, nil
 }
 
 func RowsToEvents(rows *sql.Rows) (int64, int64, []*server.Event, error) {
@@ -415,9 +447,11 @@ func (s *SQLLog) startWatch() (chan interface{}, error) {
 	}
 
 	c := make(chan interface{})
+	s.position.advance(pollStart)
 	// start compaction and polling at the same time to watch starts
 	// at the oldest revision, but compaction doesn't create gaps
 	go s.compactor(compactInterval)
+	go s.reportGaps()
 	go s.poll(c, pollStart)
 	return c, nil
 }
@@ -425,8 +459,7 @@ func (s *SQLLog) startWatch() (chan interface{}, error) {
 func (s *SQLLog) poll(result chan interface{}, pollStart int64) {
 	var (
 		last        = pollStart
-		skip        int64
-		skipTime    time.Time
+		fillRetry   time.Duration
 		waitForMore = true
 	)
 
@@ -454,7 +487,7 @@ func (s *SQLLog) poll(result chan interface{}, pollStart int64) {
 			continue
 		}
 
-		_, _, events, err := RowsToEvents(rows)
+		_, compact, events, err := RowsToEvents(rows)
 		if err != nil {
 			logrus.Errorf("fail to convert rows changes: %v", err)
 			continue
@@ -463,6 +496,17 @@ func (s *SQLLog) poll(result chan interface{}, pollStart int64) {
 		logrus.Tracef("POLL AFTER %d, limit=%d, events=%d", last, pollBatchSize, len(events))
 
 		if len(events) == 0 {
+			continue
+		}
+
+		if compact > last {
+			// Another server compacted revisions that this one has not read, so
+			// some of their rows are gone. Clients have to list again.
+			logrus.Warnf("POLL revision=%d is behind the compact revision=%d, closing all watches", last, compact)
+			last = compact
+			s.position.advance(last)
+			s.broadcaster.CloseAll()
+			waitForMore = false
 			continue
 		}
 
@@ -480,38 +524,23 @@ func (s *SQLLog) poll(result chan interface{}, pollStart int64) {
 			// we don't want to notify row 4 because 3 is essentially dropped forever.
 			if event.KV.ModRevision != next {
 				logrus.Tracef("MODREVISION GAP: expected %v, got %v", next, event.KV.ModRevision)
-				if canSkipRevision(next, skip, skipTime) {
-					// This situation should never happen, but we have it here as a fallback just for unknown reasons
-					// we don't want to pause all watches forever
-					logrus.Errorf("GAP %s, revision=%d, delete=%v, next=%d", event.KV.Key, event.KV.ModRevision, event.Delete, next)
-				} else if skip != next {
-					// This is the first time we have encountered this missing revision, so record time start
-					// and trigger a quick retry for simple out of order events
-					skip = next
-					skipTime = time.Now()
-					select {
-					case s.notify <- next:
-					default:
-					}
+				waitForMore = false
+				if s.position.openGap(next) {
 					// Some drivers increment the revision sequence at the start of the insert
 					// transaction, but the row does not become visible to us until the transaction
 					// completes. This looks like a skip, but creating a fill record too quickly
 					// will cause the insert to fail and the transaction to roll back. Allow the
-					// driver to inject an extra delay into the retry before filling.
+					// driver to inject an extra delay before we look again and fill.
+					fillRetry = fillRetryMin
 					s.d.FillRetryDelay(s.ctx)
-					break
-				} else {
-					if err := s.d.Fill(s.ctx, next); err == nil {
-						logrus.Tracef("FILL, revision=%d, err=%v", next, err)
-						select {
-						case s.notify <- next:
-						default:
-						}
-					} else {
-						logrus.Tracef("FILL FAILED, revision=%d, err=%v", next, err)
-					}
-					break
+				} else if err := s.d.Fill(s.ctx, next, min(event.KV.ModRevision-1, next+fillBatchSize-1)); err != nil {
+					// Its transaction is still open, or has just committed. The revision must
+					// not be skipped: the row would be lost for every watch.
+					logrus.Tracef("FILL FAILED, revision=%d, err=%v", next, err)
+					s.sleep(fillRetry)
+					fillRetry = min(2*fillRetry, fillRetryMax)
 				}
+				break
 			}
 
 			// we have done something now that we should save the last revision.  We don't save here now because
@@ -531,6 +560,9 @@ func (s *SQLLog) poll(result chan interface{}, pollStart int64) {
 
 		if saveLast {
 			last = rev
+			// Before the broadcast: a watch that subscribes after it has to find
+			// these events with After.
+			s.position.advance(last)
 			if len(sequential) > 0 {
 				result <- sequential
 			}
@@ -538,15 +570,13 @@ func (s *SQLLog) poll(result chan interface{}, pollStart int64) {
 	}
 }
 
-func canSkipRevision(rev, skip int64, skipTime time.Time) bool {
-	return rev == skip && time.Since(skipTime) > time.Second
-}
-
 func (s *SQLLog) Count(ctx context.Context, prefix string) (int64, int64, error) {
 	if strings.HasSuffix(prefix, "/") {
 		prefix += "%"
 	}
-	return s.d.Count(ctx, prefix)
+	current := s.position.get()
+	rev, count, err := s.d.Count(ctx, prefix)
+	return min(rev, current), count, err
 }
 
 func (s *SQLLog) Append(ctx context.Context, event *server.Event) (int64, error) {

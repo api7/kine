@@ -2,6 +2,7 @@ package logstructured
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -93,5 +94,56 @@ func TestTTLEventsWatchStartsAtCurrentListRevision(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
+	}
+}
+
+type failingLog struct {
+	ttlWatchLog
+	appendErr error
+	watch     chan []*server.Event
+}
+
+func (l *failingLog) Append(ctx context.Context, event *server.Event) (int64, error) {
+	return 0, l.appendErr
+}
+
+func (l *failingLog) After(ctx context.Context, prefix string, revision, limit int64) (int64, []*server.Event, error) {
+	return 0, nil, errors.New("connection reset")
+}
+
+func (l *failingLog) Watch(ctx context.Context, prefix string) <-chan []*server.Event {
+	return l.watch
+}
+
+func TestAppendErrors(t *testing.T) {
+	ctx := context.Background()
+	for _, appendErr := range []error{server.ErrKeyExists, errors.New("connection reset")} {
+		conflict := appendErr == server.ErrKeyExists
+		l := New(&failingLog{appendErr: appendErr})
+		if _, _, deleted, err := l.Delete(ctx, "/old", 5); deleted || (err == nil) != conflict {
+			t.Errorf("delete, append fails with %q: deleted=%v err=%v", appendErr, deleted, err)
+		}
+		l = New(&failingLog{appendErr: appendErr})
+		if _, _, updated, err := l.Update(ctx, "/old", nil, 5, 0); updated || (err == nil) != conflict {
+			t.Errorf("update, append fails with %q: updated=%v err=%v", appendErr, updated, err)
+		}
+	}
+}
+
+// A client that got the later events would watch again from behind the history
+// that it never got.
+func TestWatchWithoutHistorySendsNoEvents(t *testing.T) {
+	log := &failingLog{watch: make(chan []*server.Event, 1)}
+	log.watch <- []*server.Event{{KV: &server.KeyValue{Key: "/new", ModRevision: 11}}}
+	close(log.watch)
+
+	wr := New(log).Watch(context.Background(), "/", 5)
+	for events := range wr.Events {
+		t.Errorf("got %d events", len(events))
+	}
+	select {
+	case <-wr.Errorc:
+	default:
+		t.Error("expected an error")
 	}
 }

@@ -49,6 +49,15 @@ func (b *Broadcaster) unsub(sub chan interface{}, lock bool) {
 	}
 }
 
+// CloseAll ends all current subscriptions. The input stays connected.
+func (b *Broadcaster) CloseAll() {
+	b.Lock()
+	defer b.Unlock()
+	for sub := range b.subs {
+		b.unsub(sub, false)
+	}
+}
+
 func (b *Broadcaster) start(connect ConnectFunc) error {
 	c, err := connect()
 	if err != nil {
@@ -74,10 +83,8 @@ func (b *Broadcaster) stream(input chan interface{}) {
 		b.Unlock()
 	}
 
+	b.CloseAll()
 	b.Lock()
-	for sub := range b.subs {
-		b.unsub(sub, false)
-	}
 	b.running = false
 	b.Unlock()
 }
