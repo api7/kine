@@ -172,6 +172,10 @@ func TestListThenWatchMissesNoLateCommit(t *testing.T) {
 			for _, kv := range list.Kvs {
 				got = append(got, string(kv.Key))
 			}
+			count, err := k.client.Get(ctx, "/k/", clientv3.WithPrefix(), clientv3.WithCountOnly())
+			if err != nil || count.Count != int64(len(got)) {
+				t.Fatalf("listed %v, counted %v, err=%v", got, count, err)
+			}
 			watch := k.client.Watch(ctx, "/k/", clientv3.WithPrefix(), clientv3.WithRev(list.Header.Revision+1))
 			time.Sleep(2500 * time.Millisecond)
 			k.put(t, ctx, "/k/last", "v")

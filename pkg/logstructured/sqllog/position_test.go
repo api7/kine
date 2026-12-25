@@ -121,11 +121,22 @@ func TestListWaitsForLowerRevisions(t *testing.T) {
 	if err != nil || kv == nil || rev >= e.open {
 		t.Fatalf("get: rev=%d kv=%v err=%v", rev, kv, err)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if rev, count, err := e.log.Count(ctx, "/k/"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected the count to wait for revision %d, got %d at %d, err=%v", e.open, count, rev, err)
+	}
+	if rev, count, err := e.log.Count(context.Background(), "/k/b"); err != nil || count != 1 || rev >= e.open {
+		t.Fatalf("count of a single key: rev=%d count=%d err=%v", rev, count, err)
+	}
 	e.insert(e.open, "/k/a")
 	e.end()
 	rev, keys, err := e.list(5 * time.Second)
 	if err != nil || rev != e.open+1 || fmt.Sprint(keys) != "[/k/seed /k/a /k/b]" {
 		t.Fatalf("list: rev=%d keys=%v err=%v", rev, keys, err)
+	}
+	if rev, count, err := e.log.Count(context.Background(), "/k/"); err != nil || rev != e.open+1 || count != 3 {
+		t.Fatalf("count: rev=%d count=%d err=%v", rev, count, err)
 	}
 }
 

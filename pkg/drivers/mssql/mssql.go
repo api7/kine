@@ -62,7 +62,8 @@ var (
 			SELECT MAX(mkv.id) AS id
 			FROM kine AS mkv
 			WHERE
-				mkv.name LIKE ?
+				mkv.name LIKE ? AND
+				mkv.id <= ?
 			GROUP BY mkv.name) AS maxkv
 			ON maxkv.id = kv.id
 		WHERE

@@ -572,12 +572,22 @@ func (s *SQLLog) poll(result chan interface{}, pollStart int64) {
 }
 
 func (s *SQLLog) Count(ctx context.Context, prefix string) (int64, int64, error) {
-	if strings.HasSuffix(prefix, "/") {
-		prefix += "%"
-	}
 	current := s.position.get()
-	rev, count, err := s.d.Count(ctx, prefix)
-	return min(rev, current), count, err
+	if !strings.HasSuffix(prefix, "/") {
+		// A single key is counted as it is now, as in List.
+		latest, err := s.d.CurrentRevision(ctx)
+		if err != nil {
+			return 0, 0, err
+		}
+		_, count, err := s.d.Count(ctx, prefix, latest)
+		return min(latest, current), count, err
+	}
+	revision, err := s.settle(ctx, 0)
+	if err != nil {
+		return 0, 0, err
+	}
+	_, count, err := s.d.Count(ctx, prefix+"%", revision)
+	return revision, count, err
 }
 
 func (s *SQLLog) Append(ctx context.Context, event *server.Event) (int64, error) {
