@@ -73,6 +73,18 @@ func (d *testDB) insertAt(db interface {
 	}
 }
 
+func (d *testDB) oceanBase() bool {
+	d.t.Helper()
+	if d.scheme != "mysql" {
+		return false
+	}
+	var version string
+	if err := d.QueryRow("SELECT VERSION()").Scan(&version); err != nil {
+		d.t.Fatal(err)
+	}
+	return strings.Contains(version, "OceanBase")
+}
+
 func (d *testDB) kine(endpoint string, poll time.Duration) *sqliteKine {
 	d.t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -179,7 +191,11 @@ func TestListThenWatchMissesNoLateCommit(t *testing.T) {
 func TestWatchWaitsForAnOpenTransaction(t *testing.T) {
 	d := openTestDB(t, true)
 	endpoint := d.endpoint
-	if param := map[string]string{"postgres": "lock_timeout=300", "mysql": "innodb_lock_wait_timeout=1"}[d.scheme]; param != "" {
+	param := map[string]string{"postgres": "lock_timeout=300", "mysql": "innodb_lock_wait_timeout=1"}[d.scheme]
+	if d.oceanBase() {
+		param = "ob_trx_lock_timeout=1000000"
+	}
+	if param != "" {
 		if strings.Contains(endpoint, "?") {
 			endpoint += "&" + param
 		} else {
@@ -207,13 +223,7 @@ func TestListPassesALongRunOfMissingRevisions(t *testing.T) {
 		t.Run(fmt.Sprint(run), func(t *testing.T) {
 			d := openTestDB(t, true)
 			k := d.kine(d.endpoint, 0)
-			var version string
-			if d.scheme == "mysql" {
-				if err := d.QueryRow("SELECT VERSION()").Scan(&version); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if run > 10_000 && (d.scheme != "mysql" && d.scheme != "sqlserver" || strings.Contains(version, "OceanBase")) {
+			if run > 10_000 && (d.scheme != "mysql" && d.scheme != "sqlserver" || d.oceanBase()) {
 				t.Skip("the run is filled, because uncommitted rows cannot be seen")
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
