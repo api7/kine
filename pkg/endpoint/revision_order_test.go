@@ -165,7 +165,7 @@ func TestListThenWatchMissesNoLateCommit(t *testing.T) {
 func TestWatchWaitsForAnOpenTransaction(t *testing.T) {
 	d := openTestDB(t, true)
 	endpoint := d.endpoint
-	if param := map[string]string{"postgres": "lock_timeout=300", "mysql": "innodb_lock_wait_timeout=1", "panweidb": "lockwait_timeout=300"}[d.scheme]; param != "" {
+	if param := map[string]string{"postgres": "lock_timeout=300", "mysql": "innodb_lock_wait_timeout=1"}[d.scheme]; param != "" {
 		if strings.Contains(endpoint, "?") {
 			endpoint += "&" + param
 		} else {
