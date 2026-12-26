@@ -5,8 +5,8 @@ go 1.23.0
 toolchain go1.24.0
 
 require (
-	172.19.16.246/cmcc/driver/panweidb-go-pq v0.0.0-00010101000000-000000000000
 	github.com/Rican7/retry v0.1.0
+	github.com/api7/panweidb-go-pq v0.0.0-20261226042752-14b7e2635c5d
 	github.com/canonical/go-dqlite v1.5.1
 	github.com/go-sql-driver/mysql v1.7.1
 	github.com/jackc/pgerrcode v0.0.0-20220416144525-469b46aa5efa
@@ -105,5 +105,3 @@ require (
 	k8s.io/utils v0.0.0-20220728103510-ee6ede2d64ed // indirect
 	sigs.k8s.io/yaml v1.3.0 // indirect
 )
-
-replace 172.19.16.246/cmcc/driver/panweidb-go-pq => github.com/api7/panweidb-go-pq v0.0.0-20251201095938-9898697e7b7a
