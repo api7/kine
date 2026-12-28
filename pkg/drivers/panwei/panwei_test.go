@@ -9,7 +9,10 @@ import (
 	"crypto/x509/pkix"
 	"database/sql"
 	"encoding/pem"
+	"errors"
 	"math/big"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -43,7 +46,7 @@ func TestCAReloadOnNewPhysicalConnections(t *testing.T) {
 	caPath := filepath.Join(t.TempDir(), "ca.pem")
 	writeSelfSignedCA(t, caPath)
 
-	dsn := "panweidb://test@127.0.0.1:1/db?sslmode=verify-full&connect_timeout=1&sslrootcert=" + caPath
+	dsn := "panweidb://test@127.0.0.1:1/db?sslmode=verify-full&connect_timeout=1&sslrootcert=" + url.QueryEscape(caPath)
 	db, err := sql.Open("panweidb", dsn)
 	if err != nil {
 		t.Fatalf("sql.Open failed: %v", err)
@@ -59,7 +62,8 @@ func TestCAReloadOnNewPhysicalConnections(t *testing.T) {
 
 	// 1. Valid CA file: driver parses CA and reaches TCP dial on closed port.
 	err = db.PingContext(ctx)
-	if err == nil || strings.Contains(err.Error(), "unable to add CA to cert pool") {
+	var opErr *net.OpError
+	if !errors.As(err, &opErr) || opErr.Op != "dial" {
 		t.Fatalf("expected dial failure with valid CA, got: %v", err)
 	}
 

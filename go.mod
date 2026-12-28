@@ -6,7 +6,7 @@ toolchain go1.24.0
 
 require (
 	github.com/Rican7/retry v0.1.0
-	github.com/api7/panweidb-go-pq v0.0.0-20261226042752-14b7e2635c5d
+	github.com/api7/panweidb-go-pq v0.0.0-20261228025337-a53ff4e0a6c8
 	github.com/canonical/go-dqlite v1.5.1
 	github.com/go-sql-driver/mysql v1.7.1
 	github.com/jackc/pgerrcode v0.0.0-20220416144525-469b46aa5efa
