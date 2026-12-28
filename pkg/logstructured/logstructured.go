@@ -123,8 +123,17 @@ func (l *LogStructured) Create(ctx context.Context, key string, value []byte, le
 		createEvent.PrevKV = prevEvent.KV
 	}
 
-	revRet, errRet = l.log.Append(ctx, createEvent)
-	return
+	rev, err = l.log.Append(ctx, createEvent)
+	return rev, appendErr(err)
+}
+
+// appendErr keeps ErrKeyExists, which means that the key has got a newer
+// revision, apart from the errors that say nothing about the key.
+func appendErr(err error) error {
+	if err == nil || errors.Is(err, server.ErrKeyExists) {
+		return err
+	}
+	return server.NewErrInsertFailed(err)
 }
 
 func (l *LogStructured) Delete(ctx context.Context, key string, revision int64) (revRet int64, kvRet *server.KeyValue, deletedRet bool, errRet error) {
@@ -158,10 +167,15 @@ func (l *LogStructured) Delete(ctx context.Context, key string, revision int64) 
 
 	rev, err = l.log.Append(ctx, deleteEvent)
 	if err != nil {
-		// If error on Append we assume it's a UNIQUE constraint error, so we fetch the latest (if we can)
-		// and return that the delete failed
-		latestRev, latestEvent, latestErr := l.get(ctx, key, "", 1, 0, true)
-		if latestErr != nil || latestEvent == nil {
+		if err := appendErr(err); !errors.Is(err, server.ErrKeyExists) {
+			return 0, nil, false, err
+		}
+		// Another writer was faster, so we fetch the latest and return that the delete failed
+		latestRev, latestEvent, err := l.get(ctx, key, "", 1, 0, true)
+		if err != nil {
+			return 0, nil, false, err
+		}
+		if latestEvent == nil {
 			return rev, event.KV, false, nil
 		}
 		return latestRev, latestEvent.KV, false, nil
@@ -255,6 +269,9 @@ func (l *LogStructured) Update(ctx context.Context, key string, value []byte, re
 
 	rev, err = l.log.Append(ctx, updateEvent)
 	if err != nil {
+		if err := appendErr(err); !errors.Is(err, server.ErrKeyExists) {
+			return 0, nil, false, err
+		}
 		rev, event, err := l.get(ctx, key, "", 1, 0, false)
 		if event == nil {
 			return rev, nil, false, err
@@ -459,10 +476,19 @@ func (l *LogStructured) Watch(ctx context.Context, prefix string, revision int64
 	logrus.Tracef("WATCH LIST key=%s rev=%d => rev=%d kvs=%d", prefix, revision, rev, len(kvs))
 
 	go func() {
-		lastRevision := revision
-		if len(kvs) > 0 {
-			lastRevision = rev
+		defer cancel()
+		defer close(result)
+
+		if err != nil {
+			// Events after the missing history must not reach the client: it would
+			// continue behind them when it watches again.
+			for range readChan {
+			}
+			return
 		}
+
+		// The client may be ahead of this server, with a revision from another one.
+		lastRevision := max(revision, rev)
 
 		if len(kvs) > 0 {
 			result <- kvs
@@ -472,8 +498,6 @@ func (l *LogStructured) Watch(ctx context.Context, prefix string, revision int64
 		for i := range readChan {
 			result <- filter(i, lastRevision)
 		}
-		close(result)
-		cancel()
 	}()
 
 	return wr
