@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	panwei "172.19.16.246/cmcc/driver/panweidb-go-pq"
+	panwei "github.com/api7/panweidb-go-pq"
 	"github.com/jackc/pgerrcode"
 	"github.com/k3s-io/kine/pkg/drivers/generic"
 	"github.com/k3s-io/kine/pkg/logstructured"
